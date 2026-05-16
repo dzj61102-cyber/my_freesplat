@@ -17,7 +17,9 @@ budget_pruning:
   tau_end: 0.2
   total_steps: 300000
 
-use_voxel_aggregation: true
+use_voxel_aggregation: true #体素聚合vs原始freesplat开关配置项
+use_importance_guide: true #重要性引导vs平均聚合开关配置项
+collect_voxel_pending_gaussians_stats: false #是否统计并输出体素内高斯数量 mean/max/min
 
 num_surfaces: 1
 

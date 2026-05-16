@@ -616,8 +616,11 @@ class ModelWrapper(LightningModule):
 
         # Save images.
         (scene,) = batch["scene"]
+        collect_voxel_pending_stats = bool(
+            getattr(self.encoder.cfg, "collect_voxel_pending_gaussians_stats", False)
+        )
         voxel_pending_stats = encoder_results.get("test_voxel_pending_gaussians_stats", None)
-        if voxel_pending_stats is not None and len(voxel_pending_stats) > 0:
+        if collect_voxel_pending_stats and voxel_pending_stats is not None and len(voxel_pending_stats) > 0:
             scene_idx = 0
             scene_stats = voxel_pending_stats[scene_idx]
             if isinstance(scene_stats, Tensor):
@@ -637,10 +640,11 @@ class ModelWrapper(LightningModule):
         print(f'processing {scene}')
         print(f"fused_num_gaussians({scene}): {fused_num_gaussians}")
         print(f"rendered_num_gaussians({scene}): {rendered_num_gaussians}")
-        print(
-            f"voxel_pending_gaussians({scene}) mean/max/min: "
-            f"{voxel_pending_mean:.4f}/{voxel_pending_max:.4f}/{voxel_pending_min:.4f}"
-        )
+        if collect_voxel_pending_stats:
+            print(
+                f"voxel_pending_gaussians({scene}) mean/max/min: "
+                f"{voxel_pending_mean:.4f}/{voxel_pending_max:.4f}/{voxel_pending_min:.4f}"
+            )
         self.test_scene_list.append(scene)
         name = get_cfg()["wandb"]["name"]
         path = self.test_cfg.output_path / name
@@ -841,6 +845,36 @@ class ModelWrapper(LightningModule):
             "rendered_num_gaussians_avg",
             float("nan"),
         )
+        fused_num_gaussians_avg = self.benchmarker.benchmarks.get(
+            "fused_num_gaussians_avg",
+            float("nan"),
+        )
+        fused_num_gaussians = np.asarray(
+            self.benchmarker.benchmarks.get("fused_num_gaussians", []),
+            dtype=float,
+        )
+        rendered_num_gaussians = np.asarray(
+            self.benchmarker.benchmarks.get("rendered_num_gaussians", []),
+            dtype=float,
+        )
+        if fused_num_gaussians.size > 0 and rendered_num_gaussians.size > 0:
+            valid_divisor = np.isfinite(fused_num_gaussians) & (fused_num_gaussians != 0)
+            per_scene_save_ratio = np.divide(
+                rendered_num_gaussians,
+                fused_num_gaussians,
+                out=np.full(rendered_num_gaussians.shape, np.nan, dtype=float),
+                where=valid_divisor,
+            )
+            save_ratio_avg = float(np.nanmean(per_scene_save_ratio))
+        else:
+            save_ratio_avg = float("nan")
+        num_gaussians_ratio = (
+            float(rendered_num_gaussians_avg / fused_num_gaussians_avg)
+            if np.isfinite(rendered_num_gaussians_avg)
+            and np.isfinite(fused_num_gaussians_avg)
+            and fused_num_gaussians_avg != 0
+            else float("nan")
+        )
         # gaussian_retention_ratio_avg = self.benchmarker.benchmarks.get(
         #     "gaussian_retention_ratio_avg",
         #     rendered_num_gaussians_avg / self.benchmarker.benchmarks["fused_num_gaussians_avg"]
@@ -848,8 +882,10 @@ class ModelWrapper(LightningModule):
         #     and self.benchmarker.benchmarks["fused_num_gaussians_avg"] > 0
         #     else float("nan"),
         # )
-        log_metric('fused_num_gaussians_avg', self.benchmarker.benchmarks["fused_num_gaussians_avg"])
+        log_metric('fused_num_gaussians_avg', fused_num_gaussians_avg)
         log_metric('rendered_num_gaussians_avg', rendered_num_gaussians_avg)
+        log_metric('save_ratio_avg', save_ratio_avg, decimals=6)
+        log_metric('num_gaussians_ratio', num_gaussians_ratio, decimals=6)
         # log_metric('gs_ratio_avg', self.benchmarker.benchmarks.get("gs_ratio_avg", float("nan")))
         # log_metric('gaussian_retention_ratio_avg', gaussian_retention_ratio_avg)
         log_metric('peak_memory_gb', peak_memory_gb)
@@ -859,6 +895,7 @@ class ModelWrapper(LightningModule):
         log_metric('mean_decoder_time', mean_decoder_time, decimals=6)
         log_metric('mean_encoder_decoder_time_sum', mean_encoder_decoder_time_sum, decimals=6)
         log_metric('fps', fps)
+        print(" ".join(summary_metrics.values()))
         summary_metrics_path = self.test_cfg.output_path / "terminal_metrics.json"
         summary_metrics_path.parent.mkdir(parents=True, exist_ok=True)
         with summary_metrics_path.open("w") as f:

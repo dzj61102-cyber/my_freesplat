@@ -143,6 +143,8 @@ class EncoderFreeSplatCfg:
     gaussian_adapter: GaussianAdapterCfg
     opacity_mapping: OpacityMappingCfg
     budget_pruning: BudgetPruningCfg
+    use_voxel_aggregation: bool = True
+    use_importance_guide: bool = True
     
     # 深度离散采样数量（cost volume 深度 bin）
     num_depth_candidates: int = 64
@@ -305,7 +307,8 @@ class EncoderFreeSplat(Encoder[EncoderFreeSplatCfg]):
     def _compute_voxel_size_from_gaussians(
         self,
         gs: Gaussians,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+    # ) -> tuple[Tensor, Tensor, Tensor]:
+    ) -> Tensor:
         """按规则计算体素边长（仅前两步：初始值 + 包围盒约束）。
 
         Returns:
@@ -319,12 +322,27 @@ class EncoderFreeSplat(Encoder[EncoderFreeSplatCfg]):
             -1, covariances.shape[-3], covariances.shape[-2], covariances.shape[-1]
         )[0]
 
-        # Step 1: v = 2 * median((x1*x2*x3)^(1/6))
-        eigvals = torch.linalg.eigvalsh(covariances).clamp_min(0.0)
-        scale_proxy = eigvals.prod(dim=-1).clamp_min(1e-24).pow(1.0 / 6.0)
-        m = torch.median(scale_proxy)
-        v_raw = 2.3 * m
+        # # # Step 1: v = 2 * median((x1*x2*x3)^(1/6))
+        # eigvals = torch.linalg.eigvalsh(covariances).clamp_min(0.0)
+        # scale_proxy = eigvals.prod(dim=-1).clamp_min(1e-24).pow(1.0 / 6.0)
+        # m = torch.median(scale_proxy)
+        # v_raw = 2.3 * m
+        # return v_raw
+
+        # 取协方差对角元素均值开方
+        diag_cov = covariances[..., 0, 0] + covariances[..., 1, 1] + covariances[..., 2, 2]
+        scale_proxy = torch.sqrt(diag_cov / 3.0).clamp_min(1e-12)
+        # 全局平均
+        m = scale_proxy.mean()
+        v_raw = 1.6 * m
         return v_raw
+
+        # # # 包围盒比例
+        # mu_max = means.max(dim=0).values
+        # mu_min = means.min(dim=0).values
+        # bbox_diag = torch.linalg.norm(mu_max - mu_min, ord=2)
+        # v_raw = 0.00015 * bbox_diag
+        # return v_raw
 
         # # Step 2: L = ||mu_max - mu_min||_2, 并限制 v 上下限
         # mu_max = means.max(dim=0).values
@@ -454,10 +472,11 @@ class EncoderFreeSplat(Encoder[EncoderFreeSplatCfg]):
         self,
         gs: Gaussians,
         scores: Tensor,
+        global_densities: Tensor,
         voxel_size: Tensor,
         tau: float = 0.5,
         collect_pending_stats: bool = False,
-    ) -> tuple[Gaussians, Tensor, Tensor, Tensor, Tensor]:
+    ) -> tuple[Gaussians, Tensor, Tensor, Tensor]:
         """按体素聚合单样本高斯（步骤 3-5）。"""
         # Step 0: 基本数值合法性检查
         means = gs.means.reshape(-1, gs.means.shape[-2], gs.means.shape[-1])[0]
@@ -467,6 +486,7 @@ class EncoderFreeSplat(Encoder[EncoderFreeSplatCfg]):
         harmonics = gs.harmonics.reshape(-1, gs.harmonics.shape[-3], gs.harmonics.shape[-2], gs.harmonics.shape[-1])[0]
         opacities = gs.opacities.reshape(-1, gs.opacities.shape[-1])[0]
         scores = scores.reshape(-1, scores.shape[-1])[0]
+        global_densities = global_densities.reshape(-1, global_densities.shape[-1])[0]
 
         eps = torch.tensor(1e-8, device=means.device, dtype=means.dtype)
         tau_tensor = torch.tensor(max(tau, 1e-6), device=means.device, dtype=means.dtype)
@@ -480,12 +500,12 @@ class EncoderFreeSplat(Encoder[EncoderFreeSplatCfg]):
             empty_stats = torch.zeros(3, device=means.device, dtype=means.dtype)
             return (
                 gs,
-                scores.unsqueeze(0),
                 torch.tensor(0, device=means.device),
                 empty_stats,
                 torch.zeros(0, device=means.device, dtype=torch.long),
             )
 
+        # 统计体素内高斯数量，平均/最大/最小高斯数
         counts = torch.bincount(inverse, minlength=n_voxels).to(means.dtype)
         counts_long = counts.to(torch.long)
         if collect_pending_stats:
@@ -498,8 +518,12 @@ class EncoderFreeSplat(Encoder[EncoderFreeSplatCfg]):
             )
 
         # Step 4: 依据用户给定公式计算正值重要性/主导占比/主导索引/聚合权重/自适应融合系数。
-        # r_i = softplus(score_i)
-        pos_scores = torch.nn.functional.softplus(scores)
+        # r_i: use_importance_guide=True 时为 softplus(score_i)；
+        # 否则直接使用 PTF 输出的融合权重 global_densities。
+        if self.cfg.use_importance_guide:
+            pos_scores = torch.nn.functional.softplus(scores)
+        else:
+            pos_scores = global_densities
         r_sum = torch.zeros(n_voxels, device=means.device, dtype=means.dtype)
         r_sum.index_add_(0, inverse, pos_scores)
         # p_i = r_i / sum_j r_j
@@ -532,6 +556,7 @@ class EncoderFreeSplat(Encoder[EncoderFreeSplatCfg]):
         group_exp_sum = torch.zeros(n_voxels, device=means.device, dtype=means.dtype)
         group_exp_sum.index_add_(0, inverse, exp_logits)
         weights = exp_logits / torch.clamp_min(group_exp_sum[inverse], eps)
+
         # ===== 旧实现（按 z-score softmax 直接加权）保留注释，不删除 =====
         # score_sum = torch.zeros(n_voxels, device=means.device, dtype=means.dtype)
         # score_sum.index_add_(0, inverse, scores)
@@ -589,11 +614,6 @@ class EncoderFreeSplat(Encoder[EncoderFreeSplatCfg]):
         log_prod.index_add_(0, inverse, log_terms)
         agg_opacities = (1.0 - torch.exp(log_prod)).clamp(0.0, 1.0 - 1e-6)
 
-        # 每个体素聚合后的重要性分数：softplus(scores) 按聚合权重 w 加权叠加。
-        score_sp = torch.nn.functional.softplus(scores)
-        agg_pos_scores = torch.zeros(n_voxels, device=means.device, dtype=means.dtype)
-        agg_pos_scores.index_add_(0, inverse, weights * score_sp)
-
         aggregated = Gaussians(
             agg_means.unsqueeze(0),
             agg_covariances.unsqueeze(0),
@@ -602,7 +622,6 @@ class EncoderFreeSplat(Encoder[EncoderFreeSplatCfg]):
         )
         return (
             aggregated,
-            agg_pos_scores.unsqueeze(0),
             torch.tensor(n_voxels, device=means.device),
             per_voxel_pending_gaussians_stats,
             counts_long,
@@ -1054,49 +1073,49 @@ class EncoderFreeSplat(Encoder[EncoderFreeSplatCfg]):
         test_num_gaussians_aggregated = []
         test_voxel_pending_gaussians_stats = []
         test_voxel_gaussian_counts_per_voxel = []
-        aggregated_gs = []
-        aggregated_scores = []
-        for idx, gs in enumerate(final_gs):
-            v_limited = self._compute_voxel_size_from_gaussians(gs)
-            # v_limited, v_raw, bbox_diag = self._compute_voxel_size_from_gaussians(gs)
-            # test_voxel_size.append(v_limited)
-            # test_voxel_size_raw.append(v_raw)
-            # test_bbox_diag.append(bbox_diag)
+        if self.cfg.use_voxel_aggregation:
+            aggregated_gs = []
+            for idx, gs in enumerate(final_gs):
+                v_limited = self._compute_voxel_size_from_gaussians(gs)
+                # v_limited, v_raw, bbox_diag = self._compute_voxel_size_from_gaussians(gs)
+                # test_voxel_size.append(v_limited)
+                # test_voxel_size_raw.append(v_raw)
+                # test_bbox_diag.append(bbox_diag)
 
-            if self.cfg.budget_pruning.enabled:
-                feat = fused_features[idx]
-                weight = fused_weights_flat[idx]
-                z = torch.cat(
-                    [feat, torch.log1p(weight).unsqueeze(-1), gs.opacities.unsqueeze(-1)],
-                    dim=-1,
+                if self.cfg.budget_pruning.enabled:
+                    feat = fused_features[idx]
+                    weight = fused_weights_flat[idx]
+                    z = torch.cat(
+                        [feat, torch.log1p(weight).unsqueeze(-1), gs.opacities.unsqueeze(-1)],
+                        dim=-1,
+                    )
+                    scores = self.importance_head(z).squeeze(-1)
+                else:
+                    # 若未启用 learned score，则回退到 opacity 作为重要性分数。
+                    scores = gs.opacities
+
+                gs_agg, n_agg, c_stats, counts_per_voxel = self._voxel_aggregate_gaussians(
+                    gs,
+                    scores,
+                    fused_weights_flat[idx],
+                    v_limited,
+                    tau=0.5,
+                    collect_pending_stats=is_testing,
                 )
-                scores = self.importance_head(z).squeeze(-1)
-            else:
-                # 若未启用 learned score，则回退到 opacity 作为重要性分数。
-                scores = gs.opacities
+                aggregated_gs.append(gs_agg)
+                test_num_gaussians_aggregated.append(n_agg)
+                if is_testing:
+                    test_voxel_pending_gaussians_stats.append(c_stats)
+                    test_voxel_gaussian_counts_per_voxel.append(counts_per_voxel)
 
-            gs_agg, s_agg, n_agg, c_stats, counts_per_voxel = self._voxel_aggregate_gaussians(
-                gs, scores, v_limited, tau=0.5, collect_pending_stats=is_testing
-            )
-            aggregated_gs.append(gs_agg)
-            aggregated_scores.append(s_agg)
-            test_num_gaussians_aggregated.append(n_agg)
+            final_gs = aggregated_gs
+            # 注意：不再在体素聚合后覆盖 results["fused_num_gaussians"]，
+            # 保持其“PTF 融合后、后处理前”的固定语义。
+            results["test_num_gaussians_aggregated"] = test_num_gaussians_aggregated
             if is_testing:
-                test_voxel_pending_gaussians_stats.append(c_stats)
-                test_voxel_gaussian_counts_per_voxel.append(counts_per_voxel)
-
-        final_gs = aggregated_gs
+                results["test_voxel_pending_gaussians_stats"] = test_voxel_pending_gaussians_stats
+                results["test_voxel_gaussian_counts_per_voxel"] = test_voxel_gaussian_counts_per_voxel
         results["gaussians"] = final_gs
-        results["gaussians_importance_scores"] = aggregated_scores
-        # 注意：不再在体素聚合后覆盖 results["fused_num_gaussians"]，
-        # 保持其“PTF 融合后、后处理前”的固定语义。
-        # results["test_voxel_size"] = test_voxel_size
-        # results["test_voxel_size_raw"] = test_voxel_size_raw
-        # results["test_bbox_diag"] = test_bbox_diag
-        results["test_num_gaussians_aggregated"] = test_num_gaussians_aggregated
-        if is_testing:
-            results["test_voxel_pending_gaussians_stats"] = test_voxel_pending_gaussians_stats
-            results["test_voxel_gaussian_counts_per_voxel"] = test_voxel_gaussian_counts_per_voxel
         # 打印
         # print(f"[EncoderFreeSplat] results['gs_ratio']: {results['gs_ratio']}")
         # print(f"[EncoderFreeSplat] results['fused_num_gaussians']: {results['fused_num_gaussians']}")
